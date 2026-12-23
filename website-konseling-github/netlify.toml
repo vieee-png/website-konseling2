@@ -9,3 +9,4 @@
 
 [[plugins]]
   package = "@netlify/plugin-nextjs"
+# build ulang
