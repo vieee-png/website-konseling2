@@ -41,6 +41,17 @@ create table if not exists psychologists (
   is_sample boolean not null default false,
   active boolean not null default true
 );
+-- Kalimat pendek untuk kartu psikolog. Database lama mendapat kolom kosong, dan kartunya memakai awal dari bio.
+alter table psychologists add column if not exists short_bio text not null default '';
+-- Foto disimpan di database karena file di server Netlify hilang setiap kali deploy.
+-- Tabelnya terpisah supaya isi foto tidak ikut terbaca saat memuat daftar psikolog.
+create table if not exists psychologist_photos (
+  psychologist_id uuid primary key references psychologists(id) on delete cascade,
+  mime text not null check (mime in ('image/jpeg','image/png','image/webp')),
+  data bytea not null,
+  version text not null default substr(gen_random_uuid()::text, 1, 8),
+  updated_at timestamptz not null default now()
+);
 create table if not exists availability (
   psychologist_id uuid not null references psychologists(id) on delete cascade,
   weekday int not null check (weekday between 0 and 6),

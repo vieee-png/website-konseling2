@@ -1,4 +1,6 @@
 import Link from "next/link";
+import { Icon } from "@/components/icons";
+import { ServiceArt } from "@/components/service-art";
 import { ShadeTree } from "@/components/shade-tree";
 import { PsychologistCard } from "@/components/ui";
 import { SERVICES } from "@/lib/config";
@@ -12,7 +14,7 @@ const STEPS = [
 ];
 
 export default async function Home() {
-  const psychologists = (await listPsychologists()).slice(0, 3);
+  const psychologists = await listPsychologists();
   return (
     <>
       <section className="hero">
@@ -33,9 +35,23 @@ export default async function Home() {
       </section>
 
       <section className="band">
-        <h2>Layanan konseling</h2>
+        <div className="intro"><h2>Layanan konseling</h2><p>Pilih yang paling dekat dengan situasi Anda. Psikolog bisa membantu mengarahkan lagi di sesi pertama.</p></div>
         <ul className="services">
-          {SERVICES.map((s) => <li key={s.id}><Link href={`/psikolog?layanan=${s.id}`}><strong>{s.name}</strong><span>{s.desc}</span></Link></li>)}
+          {SERVICES.map((s) => {
+            const count = psychologists.filter((p) => p.services.includes(s.id)).length;
+            return (
+              <li key={s.id}><Link href={`/psikolog?layanan=${s.id}`}>
+                <ServiceArt id={s.id} />
+                <strong>{s.name}</strong><span>{s.desc}</span>
+                <span className="go">{count ? `Lihat ${count} psikolog` : "Lihat layanan"}<Icon name="arrow" /></span>
+              </Link></li>
+            );
+          })}
+          <li><Link href="/psikolog">
+            <ServiceArt id="bingung" />
+            <strong>Belum yakin?</strong><span>Tidak apa-apa. Baca profil semua psikolog dulu, lalu pilih yang terasa cocok.</span>
+            <span className="go">Lihat semua psikolog<Icon name="arrow" /></span>
+          </Link></li>
         </ul>
       </section>
 
@@ -46,7 +62,7 @@ export default async function Home() {
 
       <section className="band">
         <div className="split"><h2>Psikolog kami</h2><Link href="/psikolog">Lihat semua psikolog</Link></div>
-        {psychologists.length ? <ul className="psys">{psychologists.map((p) => <PsychologistCard key={p.id} p={p} />)}</ul> : <p>Psikolog akan segera tersedia.</p>}
+        {psychologists.length ? <ul className="psys">{psychologists.slice(0, 3).map((p) => <PsychologistCard key={p.id} p={p} />)}</ul> : <p>Psikolog akan segera tersedia.</p>}
       </section>
     </>
   );

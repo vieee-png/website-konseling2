@@ -15,5 +15,11 @@ export const tanggalPendek = (d: Date | string) =>
 /** Tanggal WIB dalam bentuk YYYY-MM-DD. */
 export const isoDate = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).format(d);
 
+/** "Hari ini", "Besok", atau "3 hari lagi" menurut tanggal WIB. Kosong untuk tanggal yang sudah lewat. */
+export function hitungHari(d: Date | string) {
+  const n = Math.round((Date.parse(isoDate(new Date(d))) - Date.parse(isoDate(new Date()))) / 86400_000);
+  return n < 0 ? "" : n === 0 ? "Hari ini" : n === 1 ? "Besok" : `${n} hari lagi`;
+}
+
 export const initials = (name: string) =>
   name.replace(/,.*$/, "").split(" ").filter(Boolean).slice(0, 2).map((w) => w[0]).join("");

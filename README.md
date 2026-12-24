@@ -28,7 +28,15 @@ Untuk mencoba video call, buka sesi yang sama sebagai klien dan sebagai psikolog
 - Nama website, email, dan daftar layanan: `lib/config.ts`
 - Warna dan tampilan: `app/globals.css`
 - Kebijakan privasi: `app/privasi/page.tsx`
-- Psikolog: masuk sebagai admin, lalu buka halaman Admin
+- Ilustrasi layanan: `components/service-art.tsx` (digambar sendiri, tanpa gambar dari situs lain)
+- Psikolog: masuk sebagai admin, buka halaman Admin, lalu tekan Ubah profil. Foto, deskripsi singkat, keahlian, layanan, alamat, dan tarif diubah di sana.
+
+## Foto dan penilaian psikolog
+
+- Foto disimpan di database (tabel `psychologist_photos`), bukan di folder website, karena file di server Netlify hilang setiap kali deploy.
+- Admin memilih JPG, PNG, atau WebP sampai 8 MB. Browser memperkecilnya dan membuang data lokasi, lalu server memeriksa lagi isi dan ukurannya. Nama file asli tidak dipakai. Batasnya ada di `lib/config.ts`.
+- Bintang dan jumlah ulasan dihitung dari tabel `evaluations`, yang hanya terisi setelah klien menilai sesi yang selesai. Komentar klien tidak ditampilkan di profil.
+- Database lama mendapat tabel dan kolom baru otomatis saat server mulai. Data yang sudah ada tidak berubah.
 
 ## Keamanan kode publik
 

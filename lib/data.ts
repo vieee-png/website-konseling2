@@ -1,19 +1,23 @@
 import "server-only";
 import { notFound } from "next/navigation";
 import type { User } from "./auth";
-import { CHANGE_HOURS, DEMO, SESSION_MINUTES } from "./config";
+import { CHANGE_HOURS, DEMO, ROOM_AFTER_MINUTES, ROOM_BEFORE_MINUTES, SESSION_MINUTES } from "./config";
 import { q } from "./db";
 import { isoDate } from "./format";
 import { contactMask } from "./mask";
 
 export type Psychologist = {
   id: string; user_id: string; slug: string; name: string; license: string; education: string[];
-  experience_years: number; bio: string; approach: string; expertise: string[]; services: string[];
+  experience_years: number; short_bio: string; bio: string; approach: string; expertise: string[]; services: string[];
   modes: string[]; address: string; price: number; is_sample: boolean; active: boolean;
   rating: number | null; reviews: number;
+  /** Alamat foto di website ini, atau null bila belum ada foto. */
+  photo: string | null;
 };
 
-const PSY = `select p.*, u.name,
+const PHOTO = "(select '/foto/' || p.id::text || '/' || f.version from psychologist_photos f where f.psychologist_id=p.id) as photo";
+
+const PSY = `select p.*, u.name, ${PHOTO},
   (select avg(e.rating)::float from evaluations e join bookings b on b.id=e.booking_id where b.psychologist_id=p.id) as rating,
   (select count(*)::int from evaluations e join bookings b on b.id=e.booking_id where b.psychologist_id=p.id) as reviews
   from psychologists p join users u on u.id=p.user_id`;
@@ -23,7 +27,7 @@ export const listPsychologists = (f: { layanan?: string; mode?: string; cari?: s
     `${PSY} where p.active
       and ($1::text is null or $1 = any(p.services))
       and ($2::text is null or $2 = any(p.modes))
-      and ($3::text is null or position(lower($3) in lower(u.name || ' ' || p.bio || ' ' || array_to_string(p.expertise,' '))) > 0)
+      and ($3::text is null or position(lower($3) in lower(u.name || ' ' || p.short_bio || ' ' || p.bio || ' ' || array_to_string(p.expertise,' '))) > 0)
      order by p.experience_years desc`,
     [f.layanan || null, f.mode || null, f.cari?.trim() || null],
   );
@@ -32,6 +36,12 @@ export const allPsychologists = () => q<Psychologist>(`${PSY} order by u.name`);
 
 export async function psychologistBySlug(slug: string) {
   const [p] = await q<Psychologist>(`${PSY} where p.slug=$1 and p.active`, [slug]);
+  return p ?? notFound();
+}
+
+export async function psychologistForAdmin(id: string) {
+  if (!UUID.test(id)) notFound();
+  const [p] = await q<Psychologist>(`${PSY} where p.id=$1`, [id]);
   return p ?? notFound();
 }
 
@@ -75,11 +85,13 @@ export async function openSlots(psychologistId: string): Promise<Day[]> {
 
 /** Baris di dashboard. `partner` berisi nama psikolog untuk klien, dan kode klien untuk psikolog. */
 export type BookingItem = {
-  id: string; service: string; mode: "online" | "offline"; starts_at: Date; status: string; rating: number | null; partner: string;
+  id: string; service: string; mode: "online" | "offline"; starts_at: Date; status: string; rating: number | null; hold_until: Date | null; partner: string;
+  /** Foto psikolog, hanya terisi untuk klien. */
+  photo: string | null;
 };
 
 type BookingBase = BookingItem & {
-  client_code: string; complaint: string; price: number; hold_until: Date | null; psy_address: string; pay_status: string | null;
+  client_code: string; complaint: string; price: number; psy_address: string; pay_status: string | null;
   summary: string | null; recommendation: string | null; follow_up: string | null; shared: boolean | null; comment: string | null;
 };
 export type ClientBooking = BookingBase & {
@@ -93,17 +105,17 @@ const FROM = `from bookings b join users c on c.id=b.client_id join psychologist
   join users pu on pu.id=p.user_id left join payments y on y.booking_id=b.id
   left join session_notes n on n.booking_id=b.id left join evaluations e on e.booking_id=b.id`;
 
-const ITEM = "b.id, b.service, b.mode, b.starts_at, b.status, e.rating";
-const DETAIL = `${ITEM}, c.client_code, b.complaint, b.price, b.hold_until, p.address as psy_address, y.status as pay_status,
+const ITEM = "b.id, b.service, b.mode, b.starts_at, b.status, b.hold_until, e.rating";
+const DETAIL = `${ITEM}, c.client_code, b.complaint, b.price, p.address as psy_address, y.status as pay_status,
   n.summary, n.recommendation, n.follow_up::text as follow_up, n.shared, e.comment`;
 
 // Psikolog punya query sendiri, jadi identitas klien tidak pernah ikut terbaca, bukan sekadar disembunyikan.
 const VIEW = {
   klien: {
-    partner: "pu.name as partner", owner: "b.client_id",
+    partner: `pu.name as partner, ${PHOTO}`, owner: "b.client_id",
     detail: `${DETAIL}, 'klien' as view, b.psychologist_id, p.slug as psy_slug, y.method as pay_method, y.reference as pay_reference`,
   },
-  psikolog: { partner: "'Klien ' || c.client_code as partner", owner: "p.user_id", detail: `${DETAIL}, 'psikolog' as view` },
+  psikolog: { partner: "'Klien ' || c.client_code as partner, null as photo", owner: "p.user_id", detail: `${DETAIL}, 'psikolog' as view` },
 };
 
 export async function listBookings(user: User): Promise<BookingItem[]> {
@@ -111,6 +123,12 @@ export async function listBookings(user: User): Promise<BookingItem[]> {
   await releaseExpired();
   const v = VIEW[user.role];
   return q<BookingItem>(`select ${ITEM}, ${v.partner} ${FROM} where ${v.owner}=$1 order by b.starts_at`, [user.id]);
+}
+
+/** Kode yang dilihat psikolog, untuk ditunjukkan kepada klien pemilik akun itu sendiri. */
+export async function ownClientCode(user: User) {
+  const [c] = await q<{ client_code: string }>("select client_code from users where id=$1", [user.id]);
+  return c.client_code;
 }
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -157,13 +175,23 @@ export async function privateNotes(bookingId: string) {
 /** Klien bisa mengubah atau membatalkan sendiri sampai batas CHANGE_HOURS sebelum sesi. */
 export const canChange = (b: Pick<Booking, "starts_at" | "status">) =>
   b.status === "terkonfirmasi" && new Date(b.starts_at).getTime() > Date.now() + CHANGE_HOURS * 3600_000;
-/** Ruang dibuka 15 menit sebelum jadwal sampai 30 menit setelah sesi berakhir. */
+
+export function roomTimes(b: Pick<Booking, "starts_at">) {
+  const start = new Date(b.starts_at).getTime();
+  return { opens: new Date(start - ROOM_BEFORE_MINUTES * 60_000), closes: new Date(start + (SESSION_MINUTES + ROOM_AFTER_MINUTES) * 60_000) };
+}
+
 export function roomOpen(b: Pick<Booking, "starts_at" | "status">) {
   if (b.status !== "terkonfirmasi") return false;
   if (DEMO) return true;
-  const start = new Date(b.starts_at).getTime();
-  return Date.now() > start - 15 * 60_000 && Date.now() < start + (SESSION_MINUTES + 30) * 60_000;
+  const { opens, closes } = roomTimes(b);
+  return Date.now() > opens.getTime() && Date.now() < closes.getTime();
 }
+
+/** Sesi terkonfirmasi yang waktunya sudah habis, tetapi belum diselesaikan psikolog. */
+export const isOverdue = (b: Pick<Booking, "starts_at" | "status">) => b.status === "terkonfirmasi" && roomTimes(b).closes.getTime() < Date.now();
+
+export const msUntil = (d: Date | string) => Math.max(0, new Date(d).getTime() - Date.now());
 
 export const refundsDue = () =>
   q<{ booking_id: string; amount: number; method: string; reference: string; name: string; email: string }>(

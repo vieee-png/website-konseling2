@@ -4,13 +4,15 @@ import { randomBytes } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { endSession, requireRole, requireUser, safeNext, startSession } from "./auth";
-import { CHANGE_HOURS, DEMO, HOLD_MINUTES, PAYMENT_METHODS, PRIVACY_VERSION, SERVICES } from "./config";
-import { canChange, getBooking, openSlots, psychologistBySlug, psychologistByUser } from "./data";
+import { CHANGE_HOURS, DEMO, HOLD_MINUTES, PAYMENT_METHODS, PRIVACY_VERSION, SERVICES, SHORT_BIO_MAX } from "./config";
+import { canChange, getBooking, openSlots, psychologistBySlug, psychologistByUser, psychologistForAdmin } from "./data";
 import { q } from "./db";
 import { jam, tanggal } from "./format";
 import { hashPassword, verifyPassword } from "./password";
+import { readPhoto } from "./photo";
 
-export type FormState = { error?: string; ok?: string };
+/** `field` menunjuk isian yang bermasalah, atau "slot" bila jamnya sudah tidak tersedia. */
+export type FormState = { error?: string; ok?: string; field?: string };
 
 const text = (f: FormData, k: string, max = 200) => String(f.get(k) ?? "").trim().slice(0, max);
 const list = (s: string) => s.split(/[\n,]/).map((x) => x.trim()).filter(Boolean).slice(0, 12);
@@ -77,14 +79,14 @@ export async function createBooking(_: FormState, f: FormData): Promise<FormStat
   const mode = text(f, "mode");
   const complaint = text(f, "complaint", 2000);
 
-  if (!psy.services.includes(service)) return { error: "Pilih layanan konseling." };
-  if (!psy.modes.includes(mode)) return { error: "Pilih konseling online atau tatap muka." };
-  if (complaint.length < 10) return { error: "Ceritakan keluhan awal Anda, minimal satu kalimat." };
-  if (f.get("share") !== "on") return { error: "Setujui dulu bahwa keluhan awal dibagikan ke psikolog yang Anda pilih." };
+  if (!psy.services.includes(service)) return { error: "Pilih layanan konseling.", field: "service" };
+  if (!psy.modes.includes(mode)) return { error: "Pilih konseling online atau tatap muka.", field: "mode" };
+  if (complaint.length < 10) return { error: "Ceritakan keluhan awal Anda, minimal satu kalimat.", field: "complaint" };
+  if (f.get("share") !== "on") return { error: "Setujui dulu bahwa keluhan awal dibagikan ke psikolog yang Anda pilih.", field: "share" };
 
-  const TAKEN = "Jadwal ini baru saja diambil orang lain. Pilih jam yang lain.";
+  const TAKEN = { error: "Pesanan belum dibuat karena jam ini baru saja diambil orang lain. Pilih jam yang lain.", field: "slot" };
   const days = await openSlots(psy.id);
-  if (!days.some((d) => d.slots.includes(slot))) return { error: TAKEN };
+  if (!days.some((d) => d.slots.includes(slot))) return TAKEN;
 
   const [{ n }] = await q<{ n: number }>("select count(*)::int as n from bookings where client_id=$1 and status='menunggu'", [user.id]);
   if (n >= 3) return { error: "Anda punya 3 pesanan yang belum dibayar. Bayar atau batalkan dulu salah satunya." };
@@ -98,7 +100,7 @@ export async function createBooking(_: FormState, f: FormData): Promise<FormStat
       [user.id, psy.id, service, mode, slot, complaint, psy.price, free ? "terkonfirmasi" : "menunggu", HOLD_MINUTES],
     );
   } catch (e) {
-    if (isDuplicate(e)) return { error: TAKEN };
+    if (isDuplicate(e)) return TAKEN;
     throw e;
   }
   redirect(free ? `/sesi/${id}?baru=1` : `/bayar/${id}`);
@@ -126,8 +128,10 @@ export async function pay(_: FormState, f: FormData): Promise<FormState> {
 
 export async function cancelUnpaid(f: FormData) {
   const user = await requireUser();
-  await q("update bookings set status='dibatalkan' where id=$1 and client_id=$2 and status='menunggu'", [text(f, "id"), user.id]);
-  redirect("/dashboard");
+  const b = await getBooking(text(f, "id"), user);
+  await q("update bookings set status='dibatalkan' where id=$1 and client_id=$2 and status='menunggu'", [b.id, user.id]);
+  // Halaman sesi membaca status dari database, jadi pesannya sesuai hasil yang sebenarnya.
+  redirect(`/sesi/${b.id}?batal=1`);
 }
 
 export async function reschedule(_: FormState, f: FormData): Promise<FormState> {
@@ -166,7 +170,7 @@ export async function cancelByClient(f: FormData) {
      update payments set status='perlu_refund' where booking_id in (select id from b)`,
     [b.id, user.id, CHANGE_HOURS],
   );
-  redirect("/dashboard");
+  redirect(`/sesi/${b.id}?batal=1`);
 }
 
 export async function evaluate(_: FormState, f: FormData): Promise<FormState> {
@@ -208,13 +212,14 @@ export async function saveNotes(_: FormState, f: FormData): Promise<FormState> {
 
 export async function cancelByPsychologist(f: FormData) {
   const user = await requireRole("psikolog");
+  const b = await getBooking(text(f, "id"), user);
   await q(
     `with b as (update bookings set status='dibatalkan' where id=$1 and status='terkonfirmasi'
        and psychologist_id in (select id from psychologists where user_id=$2) returning id)
      update payments set status='perlu_refund' where booking_id in (select id from b)`,
-    [text(f, "id"), user.id],
+    [b.id, user.id],
   );
-  redirect("/dashboard");
+  redirect(`/sesi/${b.id}?batal=1`);
 }
 
 export async function saveSchedule(_: FormState, f: FormData): Promise<FormState> {
@@ -233,39 +238,85 @@ export async function saveSchedule(_: FormState, f: FormData): Promise<FormState
 
 // ---------- Admin ----------
 
-export async function addPsychologist(_: FormState, f: FormData): Promise<FormState> {
-  await requireRole("admin");
-  const name = text(f, "name", 100);
-  const email = text(f, "email").toLowerCase();
-  const password = String(f.get("password") ?? "");
-  const license = text(f, "license", 100);
-  const price = Number(f.get("price"));
-  const years = Number(f.get("years"));
-  const services = f.getAll("services").map(String).filter((s) => SERVICES.some((x) => x.id === s));
-  const modes = f.getAll("modes").map(String).filter((m) => ["online", "offline"].includes(m));
-
-  if (name.length < 2 || !EMAIL.test(email)) return { error: "Isi nama dan email yang benar." };
-  if (password.length < 8) return { error: "Kata sandi awal minimal 8 karakter." };
-  if (!license) return { error: "Isi nomor izin praktik yang sudah Anda periksa." };
-  if (!Number.isInteger(price) || price < 0 || price > 100_000_000) return { error: "Tarif harus angka 0 atau lebih." };
-  if (!Number.isInteger(years) || years < 0 || years > 70) return { error: "Lama pengalaman belum benar." };
-  if (!services.length || !modes.length) return { error: "Pilih minimal satu layanan dan satu cara konseling." };
-
-  const base = name.toLowerCase().normalize("NFD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "psikolog";
-  const slug = `${base}-${randomBytes(2).toString("hex")}`;
-  const added = await q(
-    `with u as (insert into users (name, email, phone, role, password_hash) values ($1,$2,'','psikolog',$3)
-       on conflict (email) do nothing returning id)
-     insert into psychologists (user_id, slug, license, education, experience_years, bio, approach, expertise, services, modes, address, price)
-     select id,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14 from u returning id`,
-    [name, email, await hashPassword(password), slug, license, list(text(f, "education", 1000)), years, text(f, "bio", 2000),
-      text(f, "approach", 500), list(text(f, "expertise", 500)), services, modes, text(f, "address", 300), price],
-  );
-  if (!added.length) return { error: "Email ini sudah dipakai akun lain." };
-  revalidatePath("/admin");
-  return { ok: `${name} ditambahkan. Minta psikolog masuk dan mengisi jadwal praktik.` };
+/** Isian profil yang sama untuk menambah dan mengubah psikolog. */
+function readProfile(f: FormData) {
+  const p = {
+    name: text(f, "name", 100),
+    license: text(f, "license", 100),
+    education: list(text(f, "education", 1000)),
+    years: Number(f.get("years")),
+    shortBio: text(f, "short_bio", 1000).replace(/\s+/g, " "),
+    bio: text(f, "bio", 2000),
+    approach: text(f, "approach", 500),
+    expertise: list(text(f, "expertise", 500)),
+    services: f.getAll("services").map(String).filter((s) => SERVICES.some((x) => x.id === s)),
+    modes: f.getAll("modes").map(String).filter((m) => ["online", "offline"].includes(m)),
+    address: text(f, "address", 300),
+    price: Number(f.get("price")),
+  };
+  const error = p.name.length < 2 ? "Isi nama psikolog."
+    : p.shortBio.length > SHORT_BIO_MAX ? `Deskripsi singkat maksimal ${SHORT_BIO_MAX} karakter.`
+    : !Number.isInteger(p.price) || p.price < 0 || p.price > 100_000_000 ? "Tarif harus angka 0 atau lebih."
+    : !Number.isInteger(p.years) || p.years < 0 || p.years > 70 ? "Lama pengalaman belum benar."
+    : !p.services.length || !p.modes.length ? "Pilih minimal satu layanan dan satu cara konseling."
+    : p.modes.includes("offline") && !p.address ? "Isi alamat praktik, karena psikolog ini menerima sesi tatap muka."
+    : undefined;
+  return { p, error };
 }
 
+export async function addPsychologist(_: FormState, f: FormData): Promise<FormState> {
+  await requireRole("admin");
+  const { p, error } = readProfile(f);
+  const email = text(f, "email").toLowerCase();
+  const password = String(f.get("password") ?? "");
+  if (error) return { error };
+  if (!EMAIL.test(email)) return { error: "Alamat email belum benar." };
+  if (password.length < 8 || password.length > 200) return { error: "Kata sandi awal minimal 8 karakter." };
+  if (!p.license) return { error: "Isi nomor izin praktik yang sudah Anda periksa." };
+  const { photo, error: photoError } = await readPhoto(f.get("photo"));
+  if (photoError) return { error: photoError };
+
+  const base = p.name.toLowerCase().normalize("NFD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "psikolog";
+  const slug = `${base}-${randomBytes(2).toString("hex")}`;
+  // Satu pernyataan, jadi akun, profil, dan foto tersimpan semua atau tidak sama sekali.
+  const [added] = await q<{ id: string }>(
+    `with u as (insert into users (name, email, phone, role, password_hash) values ($1,$2,'','psikolog',$3)
+       on conflict (email) do nothing returning id),
+     p as (insert into psychologists (user_id, slug, license, education, experience_years, short_bio, bio, approach, expertise, services, modes, address, price)
+       select id,$4,$5,$6::text[],$7::int,$8,$9,$10,$11::text[],$12::text[],$13::text[],$14,$15::int from u returning id),
+     f as (insert into psychologist_photos (psychologist_id, mime, data) select id, $16::text, $17::bytea from p where $16::text is not null)
+     select id from p`,
+    [p.name, email, await hashPassword(password), slug, p.license, p.education, p.years, p.shortBio, p.bio, p.approach,
+      p.expertise, p.services, p.modes, p.address, p.price, photo?.mime ?? null, photo?.data ?? null],
+  );
+  if (!added) return { error: "Email ini sudah dipakai akun lain." };
+  revalidatePath("/admin");
+  redirect(`/admin/psikolog/${added.id}?baru=1`);
+}
+
+export async function updatePsychologist(_: FormState, f: FormData): Promise<FormState> {
+  await requireRole("admin");
+  const old = await psychologistForAdmin(text(f, "id"));
+  const { p, error } = readProfile(f);
+  if (error) return { error };
+  if (!p.license && !old.is_sample) return { error: "Isi nomor izin praktik yang sudah Anda periksa." };
+  const { photo, error: photoError } = await readPhoto(f.get("photo"));
+  if (photoError) return { error: photoError };
+  const removePhoto = !photo && f.get("remove_photo") === "on";
+
+  await q(
+    `with u as (update users set name=$2 where id=$3),
+     f as (insert into psychologist_photos (psychologist_id, mime, data) select $1::uuid, $14::text, $15::bytea where $14::text is not null
+       on conflict (psychologist_id) do update set mime=excluded.mime, data=excluded.data, version=excluded.version, updated_at=now()),
+     d as (delete from psychologist_photos where psychologist_id=$1::uuid and $16::boolean)
+     update psychologists set license=$4, education=$5::text[], experience_years=$6::int, short_bio=$7, bio=$8, approach=$9,
+       expertise=$10::text[], services=$11::text[], modes=$12::text[], address=$13, price=$17::int where id=$1::uuid`,
+    [old.id, p.name, old.user_id, p.license, p.education, p.years, p.shortBio, p.bio, p.approach, p.expertise, p.services,
+      p.modes, p.address, photo?.mime ?? null, photo?.data ?? null, removePhoto, p.price],
+  );
+  revalidatePath("/admin", "layout");
+  return { ok: photo ? "Profil dan foto baru tersimpan." : removePhoto ? "Profil tersimpan dan foto dihapus." : "Profil tersimpan." };
+}
 export async function toggleActive(f: FormData) {
   await requireRole("admin");
   await q("update psychologists set active = not active where id=$1", [text(f, "id")]);
